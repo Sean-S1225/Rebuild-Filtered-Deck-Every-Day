@@ -9,12 +9,44 @@ ordering, and rescheduling settings.
 1. In Anki, open **Tools → Add-ons → Install from file**.
 2. Select `dist/rebuild_filtered_daily.ankiaddon` from this project.
 3. Restart Anki.
-4. In **Tools → Add-ons**, select **Rebuild Filtered Deck Every Day** and click
-   **Config**. Check the filtered decks you want and click **Save**.
+4. Open **Tools → Rebuild Filtered Deck Every Day…**, check the decks you
+   want, and click **Save**. The add-on’s **Config** button opens the same window.
 
-Selections start on the next study day. Cancel discards changes. The list is
-refreshed whenever Config opens; ordinary decks are excluded. Settings belong
-to each Anki profile and use deck IDs, so renaming a deck preserves its toggle.
+![Daily rebuild settings in Anki 26.11](docs/settings.png)
+
+## Choosing decks and timing
+
+- New selections start the next study day. **Cancel** discards edits. Only
+  filtered decks appear. Settings are local to this installation and profile
+  name. Deck IDs preserve selections and order when you rename a deck.
+- Search by deck name. While searching, **Select visible** and **Clear visible**
+  leave hidden selections alone. The count includes all checked decks.
+- Clear the search, select a row, then use **Move up** or **Move down**.
+  Checked decks run from top to bottom. The initial list is alphabetical.
+  Anki can only place a card in one filtered deck at a time. The add-on
+  rebuilds each deck individually and never empties the entire list first.
+  A card held by another filtered deck may still be unavailable.
+- **While reviewing** defaults to deferring all rebuilds until you leave the
+  reviewer. This includes leaving a question open overnight. You can instead
+  defer just the current card’s deck, or rebuild without waiting. The same
+  setting applies to automatic and manual actions.
+
+## Status and manual actions
+
+The status column shows which decks are disabled, scheduled, waiting for
+sync or review, failed, or rebuilt today. Successful runs show local time.
+After upgrading, an older same-day record without a timestamp shows
+**Scheduled tomorrow** until the next successful rebuild.
+
+- **Rebuild Now** runs all checked decks, including those hidden by search
+  or already rebuilt today. Use it to start immediately after installation.
+- **Retry Failed** runs only checked decks that failed this study day in the
+  current session. Select a failed row for error details. Close the dialog,
+  fix the search in Anki, then return to Tools and retry. The initial warning
+  gives you time to fix the problem. There is no immediate automatic retry.
+- Both actions ask for confirmation and save your settings. Sync first if
+  prompted. Successful manual rebuilds count for today. Deferred manual
+  requests expire when the profile closes or the study day changes.
 
 ## Behavior
 
@@ -38,8 +70,7 @@ to each Anki profile and use deck IDs, so renaming a deck preserves its toggle.
 - Skips deleted decks. A failed deck is skipped for the rest of the study
   day while other selected decks continue. Reopen the profile to retry sooner.
 - Uses Anki's background collection operations, including normal UI refresh
-  and undo handling. Overlapping filters run in deck-name order; cards already
-  in another filtered deck follow Anki's usual rebuild rules.
+  and undo handling.
 
 Targets modern Qt 6 Anki desktop (23.10+). AnkiMobile and AnkiDroid do not run
 desktop add-ons. The add-on uses `day_did_change` when available (and
@@ -52,18 +83,10 @@ success, linked profiles keep waiting.
 
 ## Development
 
-Run `python3 -m unittest discover -s tests -v` for scheduling tests using Anki
-adapters. These verify rollover, deduplication, profile isolation, missing and
-disabled decks, failures, sync gating, failed/incomplete syncs, and stale
-callbacks. Live Anki/Qt behavior needs a manual smoke test:
-install, select a filtered deck, reopen Config to confirm persistence, then
-cross a study-day boundary and confirm its contents refresh only once after
-sync. Also study on a phone, sync the phone, leave desktop unsynced until the
-next day, then sync desktop: confirm the rebuild uses the downloaded due dates.
-Try a failed/cancelled sync and closing the profile during sync as well.
-
-To rebuild the installation archive:
-
-```sh
-python3 build.py
-```
+Run `python3 -m unittest discover -s tests -v` for scheduler regression tests.
+Build the installation archive with `python3 build.py`. With Anki desktop
+Python packages installed in a dedicated environment, run
+`python3 tests/anki_smoke.py` to test the archive in a disposable profile.
+It uses offscreen Qt and synthetic cards, including a deliberately invalid
+search and a real 30-second timer tick. See [compatibility results](COMPATIBILITY_TESTS.md)
+for the tested versions and scope.
