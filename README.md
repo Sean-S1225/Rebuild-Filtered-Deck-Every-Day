@@ -12,6 +12,12 @@ ordering, and rescheduling settings.
 4. Open **Tools → Rebuild Filtered Deck Every Day…**, check the decks you
    want, and click **Save**. The add-on’s **Config** button opens the same window.
 
+If switching to an AnkiWeb installation, record your selections first.
+The upload package declares a conflict with the file-installed copy so
+Anki can disable it. Restart and reselect your decks in the new copy.
+The old settings remain in the original add-on folder. If Anki reports
+two active copies, disable the extra copy under **Tools → Add-ons**.
+
 ![Daily rebuild settings in Anki 26.11](docs/settings.png)
 
 ## Choosing decks and timing
@@ -28,8 +34,10 @@ ordering, and rescheduling settings.
   A card held by another filtered deck may still be unavailable.
 - **While reviewing** defaults to deferring all rebuilds until you leave the
   reviewer. This includes leaving a question open overnight. You can instead
-  defer just the current card’s deck, or rebuild without waiting. The same
-  setting applies to automatic and manual actions.
+  defer just the current card’s deck, or rebuild without waiting. If the
+  current deck changes before queued work starts, Anki checks eligibility
+  again on the next pass. The same setting applies to automatic and manual
+  actions. Linked profiles need a new sync once a deferred deck is ready.
 
 ## Status and manual actions
 
@@ -44,23 +52,31 @@ After upgrading, an older same-day record without a timestamp shows
   current session. Select a failed row for error details. Close the dialog,
   fix the search in Anki, then return to Tools and retry. The initial warning
   gives you time to fix the problem. There is no immediate automatic retry.
-- Both actions ask for confirmation and save your settings. Sync first if
-  prompted. Successful manual rebuilds count for today. Deferred manual
-  requests expire when the profile closes or the study day changes.
+- Both actions ask for confirmation and save your settings. For linked
+  profiles, they start a fresh sync for ready decks. If media sync is still
+  running, press **Sync** once it finishes. Successful manual rebuilds count
+  for today. Pending requests expire on profile close or study-day change.
 
 ## Behavior
 
-- Uses Anki's scheduler day, including your configured rollover hour.
+- Follows **Next day starts at** in Anki Preferences. The scheduler supplies
+  the study day. Moving it backward does not reset the latest successful day
+  or trigger an early rebuild. After replacing a collection with an older
+  one, you can reset a deck’s schedule by unchecking it, saving, and enabling
+  it again.
 - Checks every 30 seconds while a profile is open, including after sleep.
-- Sync your phone first so its reviews reach AnkiWeb. Linked profiles wait
-  for a successful desktop collection sync in the current study day and
-  session. Enable startup auto-sync or press Sync. If sync spans rollover,
-  sync again. Shutdown syncs do not trigger rebuilds.
-- Failed or cancelled syncs, failed status checks, and outstanding sync
-  requirements leave rebuilds pending. After a login error, sign back in
-  and sync. The add-on remembers a linked profile even after logout or
-  restart. This also applies to intentional logout. Profiles the add-on
-  has never seen linked can rebuild offline.
+- **Sync your phone first** so its reviews reach the server. A successful
+  desktop sync authorizes only the decks ready for that batch. Enable
+  startup auto-sync or press **Sync**. If sync spans rollover or if a deck
+  was deferred, sync again when the deck is ready. Shutdown syncs never
+  trigger rebuilds. Sync desktop again to send the rebuilt decks to your
+  other devices. Use automation on one desktop per collection.
+- Failed or cancelled syncs and failed or incomplete status checks leave the
+  work pending. After a login error, sign back in and sync.
+- Profiles that have never been linked can rebuild offline. If you permanently
+  stopped syncing, sign out, open this add-on’s settings, select the offline
+  checkbox, and confirm when saving. Doing so can overwrite newer reviews
+  if you continue studying elsewhere. Signing back in restores sync protection.
 - Catches up on profile open if Anki was closed at rollover. It rebuilds once
   for the current day, without replaying every missed day.
 - Records successful rebuilds so reopening Anki does not repeat them that day.
@@ -84,9 +100,20 @@ success, linked profiles keep waiting.
 ## Development
 
 Run `python3 -m unittest discover -s tests -v` for scheduler regression tests.
-Build the installation archive with `python3 build.py`. With Anki desktop
-Python packages installed in a dedicated environment, run
-`python3 tests/anki_smoke.py` to test the archive in a disposable profile.
-It uses offscreen Qt and synthetic cards, including a deliberately invalid
-search and a real 30-second timer tick. See [compatibility results](COMPATIBILITY_TESTS.md)
-for the tested versions and scope.
+Build both packages with `python3 build.py`. Use
+`dist/rebuild_filtered_daily.ankiaddon` for file installs and
+`dist/ankiweb-upload.ankiaddon` for submission to AnkiWeb. The upload
+manifest includes the file-install conflict. The Python code is identical.
+
+Run the following in a dedicated Python environment containing desktop Anki.
+For the second command, supply the Python executable from an environment
+with the Anki 26.11 sync server.
+
+```sh
+python3 tests/anki_smoke.py
+python3 tests/anki_smoke.py --server-python /path/to/anki-26.11/bin/python
+```
+
+The offscreen tests create temporary profiles and synthetic cards. The
+two-client tests start a private server on loopback. See the
+[compatibility results](COMPATIBILITY_TESTS.md) for coverage and limits.

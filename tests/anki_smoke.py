@@ -1,5 +1,9 @@
 """Run with a desktop Anki Python environment. No existing profile is opened."""
+import importlib
 import os
+import secrets
+import socket
+from contextlib import contextmanager
 import subprocess
 import sys
 import tempfile
@@ -11,7 +15,39 @@ from zipfile import ZipFile
 archive = Path(__file__).resolve().parents[1] / "dist" / "rebuild_filtered_daily.ankiaddon"
 
 
-def run():
+@contextmanager
+def server(home, python, env):
+    """Serve an empty collection on loopback only, never on a public interface."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    token = secrets.token_hex(16)
+    env.update(TEST_PORT=str(port), TEST_TOKEN=token)
+    server_env = {k: v for k, v in env.items() if not k.startswith("SYNC_")}
+    server_env.update(
+        SYNC_BASE=str(home / "server"),
+        SYNC_USER1="test:" + token,
+        SYNC_HOST="127.0.0.1",
+        SYNC_PORT=str(port),
+    )
+    process = subprocess.Popen([python, "-I", "-m", "anki.syncserver"], env=server_env, cwd=home)
+    try:
+        for _ in range(100):
+            assert process.poll() is None
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.1).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("Local server failed to start")
+        yield
+    finally:
+        process.terminate()
+        process.wait(5)
+
+
+def run(scenario, python=None):
     with tempfile.TemporaryDirectory(prefix="daily-smoke-") as folder:
         home = Path(folder).resolve()
         env = dict(
@@ -26,22 +62,34 @@ def run():
             LANG="en_US.UTF-8",
             LC_ALL="en_US.UTF-8",
         )
-        subprocess.run(
-            [sys.executable, "-I", "-u", str(Path(__file__).resolve()), "--child"],
-            cwd=home,
-            env=env,
-            check=True,
-            timeout=100,
-        )
+
+        def launch():
+            subprocess.run(
+                [sys.executable, "-I", "-u", str(Path(__file__).resolve()), "--child", scenario],
+                cwd=home,
+                env=env,
+                check=True,
+                timeout=100,
+            )
+
+        if python:
+            with server(home, python, env):
+                launch()
+        else:
+            launch()
 
 
-def exercise():
+def exercise(scenario):
     home = Path.cwd()
     base = home / "base"
     assert home.name.startswith("daily-smoke-") and home == Path.home() and not base.exists()
-    dest = base / "addons21" / "rebuild_filtered_daily"
+    # Exercise both a file install and the numeric folder used by AnkiWeb.
+    linked = scenario in ("manual", "retry", "deferred")
+    module = "123456789" if linked else "rebuild_filtered_daily"
+    build = archive.with_name("ankiweb-upload.ankiaddon") if linked else archive
+    dest = base / "addons21" / module
     dest.mkdir(parents=True)
-    with ZipFile(archive) as package:
+    with ZipFile(build) as package:
         assert sorted(package.namelist()) == [
             "__init__.py",
             "addon.py",
@@ -84,7 +132,8 @@ def exercise():
     assert Path(mw.pm.collectionPath()).resolve().is_relative_to(base) and not mw.pm.sync_auth()
     c = mw._rebuild_filtered_daily
     assert c.timer.interval() == 30000 and c.timer.isActive()
-    from rebuild_filtered_daily import addon, options
+    addon = importlib.import_module(module + ".addon")
+    options = importlib.import_module(module + ".options")
 
     assert Path(addon.__file__).resolve().parent == dest
     warnings = []
@@ -145,7 +194,7 @@ def exercise():
     a, b, shared = map(add, ("one", "two", "shared"))
     x = deck("A · General", "tag:one OR tag:shared")
     y = deck("B · Focus", "tag:two OR tag:shared")
-    deck("C · Later", "tag:later")
+    z = deck("C · Later", "tag:later")
 
     def cards():
         return tuple(col.get_card(cid).did for cid in (a, b, shared))
@@ -179,6 +228,103 @@ def exercise():
     dialog(cancel)
     assert c.settings()[1]["enabled"] == [str(y), str(x)]
     print("PASS Tools, search, visible selection, order, Save and Cancel")
+
+    if linked:
+        import aqt.sync
+        from anki.collection import Collection
+
+        search(x, "tag:one is:new")
+        extra = add("one")
+        col.decks.select(1)
+        c.save_options([str(x)], [str(x)], "all")
+        endpoint = "http://127.0.0.1:" + str(int(os.environ["TEST_PORT"])) + "/"
+        auth = col.sync_login("test", os.environ["TEST_TOKEN"], endpoint)
+        mw.pm.set_custom_sync_url(endpoint)
+        mw.pm.set_sync_username("test")
+        mw.pm.set_sync_key(auth.hkey)
+        mw.pm.profile["syncMedia"] = False
+        mw.pm.profile["autoSync"] = False
+        assert mw.pm.sync_auth().endpoint == endpoint
+        aqt.sync.confirm_full_upload = lambda mw, usn, done: aqt.sync.full_upload(mw, usn, done)
+        c.check()
+
+        def desktop_sync():
+            assert mw.pm.sync_auth().endpoint == endpoint
+            done = []
+            mw._sync_collection_and_media(lambda: done.append(True))
+            wait(lambda: done and not c.syncing, 15)
+            settle()
+            wait(lambda: not c.busy)
+
+        desktop_sync()
+        peer = Collection(str(home / "second.anki2"))
+        peer.close_for_full_sync()
+        peer.full_upload_or_download(auth=mw.pm.sync_auth(), server_usn=None, upload=False)
+        peer.reopen(after_full_sync=True)
+        peer.decks.select(1)
+
+        if scenario == "retry":
+            search(x, "(")
+            dialog(lambda d: d.now.click())
+            wait(lambda: c.error_for(str(x), day) and not c.busy)
+            search(x, "tag:one is:new")
+        elif scenario == "deferred":
+            settle(1)
+            mw.moveToState("review")
+            wait(lambda: mw.state == "review" and mw.reviewer.card is not None)
+            assert hour(0) == day + 1
+            desktop_sync()
+            assert mw.state == "review" and col.get_card(extra).did == 1
+
+        def peer_sync():
+            result = peer.sync_collection(mw.pm.sync_auth(), False)
+            assert result.required == result.NO_CHANGES
+
+        peer_sync()
+        time.sleep(1.1)
+        card = peer.sched.getCard()
+        assert card.id == a
+        peer.sched.answerCard(card, 4)
+        due = peer.get_card(a).due
+        peer_sync()
+        assert col.get_card(a).reps == 0 and peer.get_card(a).reps == 1
+        time.sleep(1.1)
+        if scenario == "deferred":
+            mw.moveToState("deckBrowser")
+            settle()
+            assert not c.busy and col.get_card(a).did == 1 and col.get_card(extra).did == 1
+            desktop_sync()
+        else:
+            dialog(lambda d: (d.retry if scenario == "retry" else d.now).click())
+        wait(lambda: not c.busy and not c.syncing and col.get_card(extra).did == x)
+        desktop_sync()
+        peer_sync()
+        for client in (col, peer):
+            card = client.get_card(a)
+            assert card.reps == 1 and card.due == due and card.did == 1 and card.type == 2
+            assert client.get_card(extra).did == x
+            assert client.db.scalar("select count(*) from revlog where cid=?", a) == 1
+        print("PASS two-client", scenario, aqt.appVersion)
+        peer.close()
+        mw.pm.clear_sync_auth()
+
+        def offline(d):
+            assert d.offline.isVisible()
+            d.offline.setChecked(True)
+            options.askUser = lambda *args, **kwargs: False
+            save(d)
+            assert c.requires_sync and d.isVisible()
+            options.askUser = confirm
+            save(d)
+
+        dialog(offline)
+        assert not c.requires_sync and not c.settings()[1]["requires_sync"]
+        mw.pm.set_sync_key(auth.hkey)
+        c.check()
+        assert c.requires_sync
+        print("PASS offline confirmation and relink")
+        col.close()
+        os._exit(0)
 
     def cancel_manual(d):
         options.askUser = lambda *args, **kwargs: False
@@ -264,6 +410,33 @@ def exercise():
     wait(lambda: not c.busy and cards() == (x, y, y))
     assert mw.state == "review" and len(warnings) == 1
     print("PASS no deferral in reviewer", aqt.appVersion)
+    mw.moveToState("deckBrowser")
+    col.sched.empty_filtered_deck(x)
+    # A new selection must not run on an earlier scheduler day either.
+    later = add("later")
+    c.save_options([str(y), str(x), str(z)], [str(y), str(x), str(z)], "none")
+    # The same user-configured hour can move the scheduler backward.
+    assert hour(23) == day
+    c.check()
+    assert not c.busy and col.get_card(a).did == 1
+    assert hour(0) == day + 1
+    c.check()
+    assert not c.busy and col.get_card(a).did == 1
+    assert col.get_card(later).did == 1
+    c.save_options([str(y), str(x)], [str(y), str(x), str(z)], "none")
+    print("PASS rollback and return to original day")
+
+    # AnkiWeb supplies a numeric install ID. The legacy config must survive.
+    assert mw.addonManager.isEnabled("rebuild_filtered_daily")
+    mw.addonManager.install(
+        str(archive.with_name("ankiweb-upload.ankiaddon")),
+        manifest={"package": "123456789"},
+        force_enable=True,
+    )
+    assert not mw.addonManager.isEnabled("rebuild_filtered_daily")
+    assert mw.addonManager.isEnabled("123456789")
+    assert c.settings()[1]["enabled"] == [str(y), str(x)]
+    print("PASS numeric install disables legacy copy and preserves its settings")
     col.close()
     os._exit(0)
 
@@ -271,7 +444,10 @@ def exercise():
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Run without -O so assertions are active")
-    if sys.argv[1:] == ["--child"]:
-        exercise()
+    if sys.argv[1:2] == ["--child"]:
+        exercise(sys.argv[2])
+    elif sys.argv[1:2] == ["--server-python"]:
+        for case in ("manual", "retry", "deferred"):
+            run(case, os.path.abspath(sys.argv[2]))
     else:
-        run()
+        run("offline")

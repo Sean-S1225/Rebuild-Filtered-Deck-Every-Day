@@ -1,8 +1,61 @@
 # Anki desktop compatibility tests
 
-## Version 1.1.0 · December 14, 2026
+## Version 1.1.1 · December 14, 2026
 
-[Packaged build](dist/rebuild_filtered_daily.ankiaddon) SHA-256
+The [1.1.0 review](RELEASE_REVIEW_1.1.md) describes the original failures.
+The [desktop test](tests/anki_smoke.py) uses offscreen Qt with synthetic
+profiles and a separate temporary home for every run.
+
+| Anki desktop | Offline and rollover | Numeric installation | Rebuild Now | Retry Failed | Deferred rebuild | Logout and relink |
+| --- | --- | --- | --- | --- | --- | --- |
+| 23.10 | Pass | Pass | Pass | Pass | Pass | Pass |
+| 24.11 | Pass | Pass | Pass | Pass | Pass | Pass |
+| 25.07 | Pass | Pass | Pass | Pass | Pass | Pass |
+| 26.11 | Pass | Pass | Pass | Pass | Pass | Pass |
+
+### What changed and how it was tested
+
+- Each version ran the existing settings, ordering, failure, timer and
+  reviewer checks. The test changed the disposable profile’s scheduler
+  rollover hour from 23 to 0 and back, then returned to 0. It checked
+  that an emptied deck stayed empty and a new selection did not run early.
+  The system clock remained untouched.
+- Anki’s installer was given a synthetic numeric AnkiWeb ID and the upload
+  package. It disabled the legacy file copy and preserved its settings.
+  The linked runs loaded the upload package from a numeric directory.
+  The separate runtime guard was tested with both registration orders.
+- Three separate two-client runs per version covered manual rebuild, repair
+  and retry after an invalid search, and review deferral. Each used a private
+  Anki 26.11 loopback server with temporary credentials. After an earlier
+  desktop sync, a second collection answered Easy and uploaded that review.
+  The desktop still had the old card. For the deferred case, leaving review
+  alone had to leave both cards untouched until another desktop sync.
+- After the rebuild and subsequent syncs, both collections retained the
+  review card’s due date, card type, one repetition and one history entry.
+  A second untouched card entered the filter, proving that the rebuild ran.
+- After clearing credentials, the test declined the offline warning and
+  checked protection remained active, then confirmed offline mode and
+  verified that signing back in restored protection.
+- All 46 scheduler and controller tests passed. They also check that a
+  changed question invalidates a queued rebuild, missing IDs avoid a full
+  deck listing, and a retry’s sync cannot include unrelated pending decks.
+
+### Test scope and artifacts
+
+Apple Silicon macOS 14.3.1, Python 3.11, PyQt 6.8.0 and Qt 6.8.1. The
+tests intercepted warnings and confirmations. They did not exercise public
+AnkiWeb upload, mobile apps, other operating systems or other add-ons.
+The sync fix cannot download reviews still offline on another device or
+prevent concurrent changes made after the new sync.
+
+| Package | SHA-256 |
+| --- | --- |
+| [File installer](dist/rebuild_filtered_daily.ankiaddon) | `a1a773b61db1e749921c5a5b1f25d7b7804e1044c8b56adbc9f1cd25b821a6dd` |
+| [AnkiWeb upload](dist/ankiweb-upload.ankiaddon) | `df1c0fae128e1352f6c2f1f02a71aa4f7d72926deec945064e457d4d191d3481` |
+
+## Version 1.1.0 · historical baseline
+
+[Packaged build](https://github.com/Sean-S1225/Rebuild-Filtered-Deck-Every-Day/blob/6e5d23b/dist/rebuild_filtered_daily.ankiaddon) SHA-256
 `8cfe1f98d0d0b88fb06fb7f84310b12deea88810d0324f6ff4458c0dc5412d9c`.
 
 | Anki desktop | Tools, search and selection | Status and retry | Manual rebuild and order | Review modes | Local sync |
