@@ -117,3 +117,7 @@ python3 tests/anki_smoke.py --server-python /path/to/anki-26.11/bin/python
 The offscreen tests create temporary profiles and synthetic cards. The
 two-client tests start a private server on loopback. See the
 [compatibility results](COMPATIBILITY_TESTS.md) for coverage and limits.
+
+## License
+
+This add-on is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (AGPL-3.0-only).
