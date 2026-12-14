@@ -42,6 +42,10 @@ profiles and a separate temporary home for every run.
 
 ### Test scope and artifacts
 
+The checksums below include a subsequent wording update in the settings window.
+The four-version matrix predates that copy edit. The revised window was checked
+in Anki 26.11 with a disposable profile.
+
 Apple Silicon macOS 14.3.1, Python 3.11, PyQt 6.8.0 and Qt 6.8.1. The
 tests intercepted warnings and confirmations. They did not exercise public
 AnkiWeb upload, mobile apps, other operating systems or other add-ons.
@@ -50,8 +54,8 @@ prevent concurrent changes made after the new sync.
 
 | Package | SHA-256 |
 | --- | --- |
-| [File installer](dist/rebuild_filtered_daily.ankiaddon) | `a1a773b61db1e749921c5a5b1f25d7b7804e1044c8b56adbc9f1cd25b821a6dd` |
-| [AnkiWeb upload](dist/ankiweb-upload.ankiaddon) | `df1c0fae128e1352f6c2f1f02a71aa4f7d72926deec945064e457d4d191d3481` |
+| [File installer](dist/rebuild_filtered_daily.ankiaddon) | `13fa344ac35b3dea5993f615058a8ff7dede8af9ab409607782bf1a719afbd2b` |
+| [AnkiWeb upload](dist/ankiweb-upload.ankiaddon) | `92c81a426e91bf48a65ec1245f958c68ba321835738a88717919827d1933f487` |
 
 ## Version 1.1.0 · historical baseline
 

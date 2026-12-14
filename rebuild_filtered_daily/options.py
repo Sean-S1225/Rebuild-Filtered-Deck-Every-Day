@@ -65,13 +65,14 @@ class Options(QDialog):
         heading.addWidget(self.count)
         layout.addLayout(heading)
         intro = QLabel(
-            "New selections start next study day. Linked profiles wait for a successful sync."
+            "Check the decks you want to rebuild each day. New selections start on your next study day. "
+            "Anki uses the start time you set in Preferences."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
         filters = QHBoxLayout()
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Search filtered decks")
+        self.search.setPlaceholderText("Search filtered decks by name")
         self.search.setClearButtonEnabled(True)
         filters.addWidget(self.search, 1)
         self.select = QPushButton("Select all")
@@ -117,9 +118,9 @@ class Options(QDialog):
         review = QHBoxLayout()
         review.addWidget(QLabel("While reviewing"))
         self.mode = QComboBox()
-        self.mode.addItem("Defer all rebuilds until review ends", "all")
-        self.mode.addItem("Defer only the deck being studied", "current")
-        self.mode.addItem("Rebuild without waiting", "none")
+        self.mode.addItem("Wait until I finish reviewing", "all")
+        self.mode.addItem("Pause rebuilds only for the deck I’m studying", "current")
+        self.mode.addItem("Allow rebuilds while I study", "none")
         self.mode.setCurrentIndex(max(0, self.mode.findData(settings.get("defer", "all"))))
         review.addWidget(self.mode, 1)
         layout.addLayout(review)
@@ -136,7 +137,11 @@ class Options(QDialog):
         layout.addWidget(self.notice)
         actions = QHBoxLayout()
         self.now = QPushButton("Rebuild Now…")
+        self.now.setToolTip("Rebuild all checked decks, including any already rebuilt today.")
         self.retry = QPushButton("Retry Failed…")
+        self.retry.setToolTip(
+            "After fixing a problem in Anki, retry just the checked decks that failed."
+        )
         actions.addWidget(self.now)
         actions.addWidget(self.retry)
         actions.addStretch()
@@ -214,9 +219,10 @@ class Options(QDialog):
         self.up.setEnabled(not filtered and index > 0)
         self.down.setEnabled(not filtered and 0 <= index < len(rows) - 1)
         self.order_hint.setText(
-            "Clear search to change the order."
+            "Select or clear only the decks shown here. Clear the search to change the order."
             if filtered
-            else "Checked decks rebuild from top to bottom. Cards in other filters stay there until released."
+            else "Anki rebuilds checked decks from top to bottom. If filters overlap, earlier decks "
+            "get the first chance to include available cards."
         )
         busy = c.busy or c.syncing
         self.buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(not busy)
@@ -250,21 +256,32 @@ class Options(QDialog):
         current = self.tree.currentItem()
         error = c.error_for(current.data(0, ROLE), day) if current else None
         if not rows:
-            text = "Create a filtered deck in Anki to get started."
+            text = "To get started, choose Tools → Create Filtered Deck in Anki, then reopen this window."
         elif not visible:
-            text = "No decks match your search."
+            text = "No decks match your search. Clear the search to see all filtered decks."
         elif busy:
             text = "Rebuilding decks…"
         elif error:
             text = f"Failed · {error}"
         elif failed:
-            text = "Select a failed deck to see its error. Fix the filter in Anki before retrying."
+            text = "Select a failed deck to see what went wrong. Once you’ve fixed it in Anki, choose Retry Failed."
         elif signed_out:
-            text = "Sign in and sync, or confirm offline use and save."
+            text = "Sign in and sync to resume rebuilds. If you’ve stopped syncing this profile, check the box above and save."
         elif "Waiting for sync" in states.values():
-            text = "Press Sync to rebuild pending decks. Manual actions start a fresh sync."
+            text = (
+                "Sync your other devices first, then press Sync here to rebuild the waiting decks."
+            )
         else:
-            text = ""
+            text = {
+                "all": "All decks wait until you return to the deck list or overview.",
+                "current": "Other decks can rebuild right away. Your current deck waits until you switch decks or finish.",
+                "none": "Rebuilding can change which cards are in the deck you’re studying.",
+            }[self.mode.currentData()]
+            if c.requires_sync:
+                if self.mode.currentData() == "none":
+                    text += " Decks rebuild after a successful sync."
+                else:
+                    text += " Press Sync afterward to rebuild any decks that waited."
         self.notice.setText(text)
 
     def save(self, action=None):
@@ -299,19 +316,19 @@ class Options(QDialog):
             noun = "deck" if len(targets) == 1 else "decks"
             message = (
                 f"Save settings and rebuild {len(targets)} {description} {noun}?"
-                "\n\nSuccessful rebuilds count for today."
+                "\n\nEach successful rebuild counts toward today’s schedule."
             )
             if self.search.text().strip():
-                message += " Search does not limit which checked decks are included."
+                message += " This includes checked decks hidden by your search."
             if c.requires_sync:
                 message += (
                     "\n\nSync other devices first. Anki will sync before rebuilding ready decks."
                 )
             if any(map(c.deferred(mode), targets)):
                 message += (
-                    "\n\nThe current deck waits until it is no longer being studied."
+                    "\n\nYour current deck will wait until you switch decks or finish reviewing."
                     if mode == "current"
-                    else "\n\nDecks wait until you leave the reviewer."
+                    else "\n\nRebuilds will wait until you finish reviewing."
                 )
                 if c.requires_sync:
                     message += " Press Sync when the deferred decks are ready."
