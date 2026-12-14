@@ -15,7 +15,7 @@ def load_addon():
     sys.modules["aqt"].gui_hooks = SimpleNamespace()
     sys.modules["aqt.operations"].CollectionOp = None
     for name in (
-        "QDialog",
+        "QAction",
         "QDialogButtonBox",
         "QLabel",
         "QListWidget",
@@ -61,6 +61,7 @@ class RolloverTests(unittest.TestCase):
         self.sync_status = SimpleNamespace(required=0, NO_CHANGES=0)
         self.sync_callbacks = []
         self.mw = SimpleNamespace(
+            state="deckBrowser",
             pm=SimpleNamespace(name="A", sync_auth=lambda: self.auth),
             col=SimpleNamespace(
                 sync_status=lambda auth: self.sync_status,
@@ -431,6 +432,117 @@ class RolloverTests(unittest.TestCase):
         self.controller.mw.pm.name = "B"
         self.controller.check()
         self.assertEqual(self.calls, [])
+
+    def test_status_distinguishes_first_schedule_failure_and_completion(self):
+        c = self.controller
+        c.save_options(["2", "3", "4"], ["2", "3", "4"], "all")
+
+        def status():
+            _, settings = c.settings()
+            return c.statuses(settings, settings["enabled"], "all", 11)
+
+        self.assertEqual(status(), {"2": "Pending", "3": "Pending", "4": "Starts tomorrow"})
+        self.fail.add(2)
+        c.check()
+        self.assertEqual(status()["2"], "Failed")
+        self.assertIn("Invalid search", c.error_for("2", 11))
+        self.assertRegex(status()["3"], r"^Rebuilt today · \d\d:\d\d$")
+        self.assertEqual(status()["4"], "Starts tomorrow")
+        self.assertEqual(self.calls, [2, 3])
+
+    def test_legacy_same_day_marker_is_not_reported_as_confirmed_success(self):
+        _, settings = self.controller.settings()
+        states = self.controller.statuses(settings, ["2"], "all", 10)
+        self.assertEqual(states["2"], "Scheduled tomorrow")
+
+    def test_failed_retry_is_explicit_and_excludes_success_and_newly_due(self):
+        c = self.controller
+        self.fail.add(2)
+        c.check()
+        self.fail.clear()
+        c.check()
+        self.assertEqual(self.calls, [2, 3])
+        self.config["profiles"]["A"]["enabled"].append("4")
+        c.request(retry=True)
+        self.assertEqual(self.calls, [2, 3, 2])
+        self.assertFalse(c.failed)
+        c.request(retry=True)
+        self.assertEqual(self.calls, [2, 3, 2])
+
+    def test_manual_rebuild_overrides_schedule_and_counts_for_today(self):
+        c = self.controller
+        c.save_options(["4"], ["4"], "all")
+        c.check()
+        self.assertEqual(self.calls, [])
+        c.request()
+        c.check()
+        self.assertEqual(self.calls, [4])
+        c.request()
+        c.check()
+        self.assertEqual(self.calls, [4, 4])
+        self.mw.col.sched.today += 1
+        c.check()
+        self.assertEqual(self.calls, [4, 4, 4])
+
+    def test_manual_and_retry_cannot_bypass_sync(self):
+        self.auth = object()
+        c = self.controller
+        c.failed["2"] = (11, "bad search")
+        c.request(retry=True)
+        c.request()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(c.statuses(c.settings()[1], ["2"], "all", 11)["2"], "Waiting for sync")
+        self.successful_sync()
+        self.assertEqual(self.calls, [2, 3])
+
+    def test_default_defers_all_and_resumes_on_review_exit(self):
+        self.mw.state = "review"
+        self.controller.check()
+        self.assertEqual(self.calls, [])
+        self.mw.state = "overview"
+        self.controller.state_changed("overview", "review")
+        self.assertEqual(self.calls, [2, 3])
+
+    def test_deferred_manual_request_survives_same_day_deduplication(self):
+        c = self.controller
+        c.check()
+        self.mw.state = "review"
+        self.mw.reviewer = SimpleNamespace(card=SimpleNamespace(did=2))
+        c.save_options(["2", "3"], ["2", "3"], "current")
+        c.request()
+        self.assertEqual(self.calls, [2, 3, 3])
+        self.mw.state = "deckBrowser"
+        c.state_changed("deckBrowser", "review")
+        c.check()
+        self.assertEqual(self.calls, [2, 3, 3, 2])
+
+    def test_review_begins_after_dispatch_before_execution(self):
+        self.delay = True
+        c = self.controller
+        c.check()
+        self.mw.state = "review"
+        c.state_changed("review", "deckBrowser")
+        self.queued.pop().execute()
+        self.assertFalse(c.busy)
+        self.assertFalse(self.calls)
+        self.assertFalse(self.warnings)
+        self.delay = False
+        self.mw.state = "deckBrowser"
+        c.state_changed("deckBrowser", "review")
+        self.assertEqual(self.calls, [2, 3])
+
+    def test_no_deferral_runs_during_review(self):
+        self.mw.state = "review"
+        self.config["profiles"]["A"]["defer"] = "none"
+        self.controller.check()
+        self.assertEqual(self.calls, [2, 3])
+
+    def test_order_survives_rename_and_skips_disabled_and_deleted(self):
+        c = self.controller
+        c.save_options(["2", "3", "99"], ["4", "3", "99", "2"], "all")
+        self.decks[2]["name"] = "Z"
+        c.check()
+        self.assertEqual(self.calls, [3, 2])
 
     def test_closed_collection_and_overlapping_checks_are_ignored(self):
         self.controller.busy = True
