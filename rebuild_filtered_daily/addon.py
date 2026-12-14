@@ -8,7 +8,7 @@ import aqt
 from aqt import gui_hooks
 from aqt.operations import CollectionOp
 from aqt.qt import QAction, QTimer
-from aqt.utils import showWarning
+from aqt.utils import showWarning, tooltip
 
 MODULE = __package__
 
@@ -20,7 +20,9 @@ class StaleBatch(Exception):
 class SyncAttempt:
     """Observe this collection only, between Anki's two sync hooks."""
 
-    def __init__(self, col):
+    def __init__(self, col, auth, ready):
+        self.auth = auth
+        self.ready = ready
         self.col = col
         self.day = col.sched.today
         self.succeeded = False
@@ -61,12 +63,12 @@ class DailyRebuilder:
         self.busy = False
         self.closing = False
         self.syncing = False
-        self.synced_day = None
         self.requires_sync = False
         self.sync_generation = 0
         self.attempt = None
         self.failed = {}
         self.requested = {}
+        self.manual_targets = None
         self.review_epoch = 0
         self.dialog = None
         # Retain unsaved changes across profile switches in this process.
@@ -81,10 +83,16 @@ class DailyRebuilder:
         settings = profiles.setdefault(self.mw.pm.name, {"enabled": [], "last_rebuilt": {}})
         return config, settings
 
-    def filtered_decks(self, order=()):
+    def filtered_decks(self, order=(), ids=None):
+        decks = self.mw.col.decks
+        candidates = (
+            decks.all()
+            if ids is None
+            else (decks.get(int(did), default=False) for did in ids if did.isdecimal())
+        )
         rank = {str(did): i for i, did in enumerate(order)}
         return sorted(
-            (d for d in self.mw.col.decks.all() if d.get("dyn")),
+            (d for d in candidates if d and d.get("dyn")),
             key=lambda d: (rank.get(str(d["id"]), len(order)), d["name"].casefold(), d["id"]),
         )
 
@@ -121,7 +129,6 @@ class DailyRebuilder:
     def profile_opened(self):
         self.closing = False
         self.syncing = False
-        self.synced_day = None
         self.failed.clear()
         self.requested.clear()
         _, settings = self.settings()
@@ -145,19 +152,24 @@ class DailyRebuilder:
         if self.dialog:
             self.dialog.reject()
         self.end_attempt()
-        self.synced_day = None
         self.sync_generation += 1
         self.timer.stop()
 
     def sync_started(self):
         self.end_attempt()
         self.syncing = True
-        self.synced_day = None
         self.sync_generation += 1
         if self.closing or not self.mw.col or not self.mw.pm.name:
             return
         self.remember_account()
-        self.attempt = SyncAttempt(self.mw.col)
+        # Snapshot eligible work before syncing. A request made later or a
+        # deck deferred at this point must wait for a new collection sync.
+        day = self.mw.col.sched.today
+        _, settings = self.settings()
+        ready = self.eligible(settings, day)
+        if self.manual_targets is not None:
+            ready.intersection_update(self.manual_targets)
+        self.attempt = SyncAttempt(self.mw.col, self.mw.pm.sync_auth(), ready)
         try:
             self.attempt.observe("sync_collection")
             self.attempt.observe("full_upload_or_download", full=True)
@@ -180,7 +192,7 @@ class DailyRebuilder:
         generation = self.sync_generation
         day = col.sched.today
         auth = self.mw.pm.sync_auth()
-        if not auth or day != attempt.day:
+        if not auth or not self.same_account(auth, attempt.auth) or day != attempt.day:
             return
 
         def verified(future):
@@ -199,8 +211,9 @@ class DailyRebuilder:
             ):
                 return
             if status.required == status.NO_CHANGES:
-                self.synced_day = day
-                self.check()
+                # Never store a day-long permission. Only this callback can
+                # start the subset that was ready when this sync began.
+                self.check(only=attempt.ready, verified_auth=auth)
 
         self.mw.taskman.run_in_background(lambda: col.sync_status(auth), verified)
 
@@ -208,7 +221,28 @@ class DailyRebuilder:
         if state == "review":
             self.review_epoch += 1
         elif old == "review":
-            QTimer.singleShot(0, self.check)
+            QTimer.singleShot(0, self.review_ended)
+
+    def review_ended(self):
+        if self.closing or self.syncing or not self.mw.col or not self.mw.pm.name:
+            return
+        if self.requires_sync:
+            _, settings = self.settings()
+            ready = self.eligible(settings, self.mw.col.sched.today)
+            if ready and self.filtered_decks(ids=ready):
+                tooltip(
+                    "Sync to rebuild deferred filtered decks."
+                    if self.mw.pm.sync_auth()
+                    else "Sign in and sync to rebuild filtered decks.",
+                    parent=self.mw,
+                )
+        else:
+            self.check()
+
+    def question_shown(self, card):
+        # Invalidate current-deck work queued before this question appeared.
+        # The collection worker must not read Qt reviewer state directly.
+        self.review_epoch += 1
 
     def deferred(self, mode):
         """Return a predicate using only a snapshot of the reviewer on the GUI thread."""
@@ -220,10 +254,14 @@ class DailyRebuilder:
             return lambda did: did == current
         return lambda did: True
 
-    def needs_sync(self, day):
-        return self.syncing or (
-            self.requires_sync and (self.synced_day != day or not self.mw.pm.sync_auth())
-        )
+    @staticmethod
+    def same_account(left, right):
+        # Anki creates a new SyncAuth object on every call. Redirects can
+        # change its endpoint, but the account key must remain unchanged.
+        return bool(left and right and getattr(left, "hkey", left) == getattr(right, "hkey", right))
+
+    def sync_status_label(self):
+        return "Waiting for sync" if self.mw.pm.sync_auth() else "Sign in and sync"
 
     def progress(self, settings, key):
         saved = dict(settings.get(key, {}))
@@ -238,16 +276,12 @@ class DailyRebuilder:
         last = self.progress(settings, "last_rebuilt")
         times = self.progress(settings, "completed_at")
         enabled = set(map(str, settings.get("enabled", [])))
-        waiting = self.needs_sync(day)
+        waiting = self.sync_status_label() if self.requires_sync else None
         defer = self.deferred(mode)
         result = {}
         for did in selected:
             if self.requested.get(did) == day:
-                status = (
-                    "Waiting for sync"
-                    if waiting
-                    else ("Waiting for review" if defer(did) else "Queued")
-                )
+                status = "Waiting for review" if defer(did) else (waiting or "Queued")
             elif did not in enabled:
                 status = "Starts tomorrow"
             elif self.error_for(did, day):
@@ -256,16 +290,19 @@ class DailyRebuilder:
                 status = "Rebuilt today · " + times[did] if times.get(did) else "Scheduled tomorrow"
             elif settings.get("enabled_on", {}).get(did) == day:
                 status = "Starts tomorrow"
-            elif waiting:
-                status = "Waiting for sync"
+            elif not self.due(did, day, last, settings.get("enabled_on", {})):
+                status = "Waiting for next study day"
             elif defer(did):
                 status = "Waiting for review"
             else:
-                status = "Pending"
+                status = waiting or "Pending"
             result[did] = status
         return result
 
-    def save_options(self, selected, order, mode):
+    def save_options(self, selected, order, mode, *, offline=False):
+        if offline and self.mw.pm.sync_auth():
+            raise ValueError("This profile is linked. Sign out before enabling offline rebuilds.")
+        requires_sync = not offline and (self.requires_sync or bool(self.mw.pm.sync_auth()))
         config, current = self.settings()
         previous = set(map(str, current.get("enabled", [])))
         day = self.mw.col.sched.today
@@ -276,8 +313,9 @@ class DailyRebuilder:
             }
         for did in set(selected) - previous:
             current["enabled_on"][did] = day
-        current.update(enabled=selected, order=order, defer=mode, requires_sync=self.requires_sync)
+        current.update(enabled=selected, order=order, defer=mode, requires_sync=requires_sync)
         self.mw.addonManager.writeConfig(MODULE, config)
+        self.requires_sync = requires_sync
         self.unsaved.pop(self.mw.pm.name, None)
         for did in previous - set(selected):
             self.failed.pop(did, None)
@@ -292,8 +330,42 @@ class DailyRebuilder:
             targets = {did for did in targets if self.error_for(did, day)}
         self.requested.update(dict.fromkeys(targets, day))
         self.check(only=targets)
+        if not self.requires_sync or not self.mw.pm.sync_auth() or self.syncing:
+            return
+        ready = self.eligible(settings, day).intersection(targets)
+        if not ready:
+            return
+        if self.mw.media_syncer.is_syncing():
+            tooltip("Press Sync when media sync finishes to rebuild.", parent=self.mw)
+            return
+        # Sync starts synchronously from Anki's button handler. In particular
+        # a retry must not pick up unrelated overdue decks on the same sync.
+        self.manual_targets = ready
+        try:
+            self.mw.on_sync_button_clicked()
+        finally:
+            self.manual_targets = None
 
-    def check(self, *_args, only=None):
+    def due(self, did, today, last, starts):
+        # A preference or timezone change can move the scheduler backward.
+        return (
+            last.get(did, -1) < today
+            and starts.get(did, -1) < today
+            and self.failed.get(did, (-1, ""))[0] < today
+        )
+
+    def eligible(self, settings, today):
+        last = self.progress(settings, "last_rebuilt")
+        starts = settings.get("enabled_on", {})
+        defer = self.deferred(settings.get("defer", "all"))
+        return {
+            did
+            for did in map(str, settings.get("enabled", []))
+            if not defer(did)
+            and (self.requested.get(did) == today or self.due(did, today, last, starts))
+        }
+
+    def check(self, *_args, only=None, verified_auth=None):
         if self.busy or self.closing or self.syncing or not self.mw.col or not self.mw.pm.name:
             return
         col = self.mw.col
@@ -303,35 +375,21 @@ class DailyRebuilder:
         self.requested = {did: day for did, day in self.requested.items() if day == today}
         self.save_progress(profile)
         self.remember_account()
-        if self.needs_sync(today):
+        if self.requires_sync and not self.same_account(verified_auth, self.mw.pm.sync_auth()):
             return
         _, settings = self.settings()
-        enabled = set(map(str, settings.get("enabled", [])))
-        last = self.progress(settings, "last_rebuilt")
-        starts = settings.get("enabled_on", {})
         mode = settings.get("defer", "all")
-        defer = self.deferred(mode)
-        due = {
-            did
-            for did in enabled
-            if (only is None or did in only)
-            and not defer(did)
-            and (
-                self.requested.get(did) == today
-                or (
-                    last.get(did) != today
-                    and starts.get(did) != today
-                    and not self.error_for(did, today)
-                )
-            )
-        }
+        due = self.eligible(settings, today)
+        if only is not None:
+            due.intersection_update(only)
         if not due:
             return
         pending = deque(
-            (d["id"], d["name"])
-            for d in self.filtered_decks(settings.get("order", []))
-            if str(d["id"]) in due
+            (d["id"], d["name"]) for d in self.filtered_decks(settings.get("order", []), due)
         )
+        if not pending:
+            return
+        previous = self.progress(settings, "last_rebuilt")
         self.busy = True
         errors = []
 
@@ -339,7 +397,15 @@ class DailyRebuilder:
             return not self.closing and not self.syncing and self.sync_generation == generation
 
         def active():
-            return authorized() and self.mw.col is col and self.mw.pm.name == profile
+            return (
+                authorized()
+                and self.mw.col is col
+                and self.mw.pm.name == profile
+                and (
+                    not self.requires_sync
+                    or self.same_account(verified_auth, self.mw.pm.sync_auth())
+                )
+            )
 
         def finish():
             self.busy = False
@@ -392,8 +458,11 @@ class DailyRebuilder:
                 # A successful mutation still counts if a sync began while
                 # its callback was waiting on the main thread.
                 progress = self.unsaved.setdefault(profile, {})
-                progress.setdefault("last_rebuilt", {})[str(did)] = today
-                progress.setdefault("completed_at", {})[str(did)] = datetime.now().strftime("%H:%M")
+                if previous.get(str(did), -1) <= today:
+                    progress.setdefault("last_rebuilt", {})[str(did)] = today
+                    progress.setdefault("completed_at", {})[str(did)] = datetime.now().strftime(
+                        "%H:%M"
+                    )
                 if self.mw.pm.name == profile and self.mw.col is col:
                     self.failed.pop(str(did), None)
                     self.requested.pop(str(did), None)
@@ -444,6 +513,19 @@ class DailyRebuilder:
 
 def setup():
     mw = aqt.mw
+    existing = getattr(mw, "_rebuild_filtered_daily", None)
+    if existing is not None:
+        mw.addonManager.setConfigAction(MODULE, existing.configure)
+        QTimer.singleShot(
+            0,
+            lambda: showWarning(
+                "Two copies of Rebuild Filtered Deck Every Day are enabled. Only the first "
+                "was started. Disable the extra copy in Tools → Add-ons and restart Anki. "
+                "Check your selections in the remaining copy.",
+                parent=mw,
+            ),
+        )
+        return
     controller = DailyRebuilder(mw)
     # Keep the controller and its timer alive for the application's lifetime.
     mw._rebuild_filtered_daily = controller
@@ -451,6 +533,7 @@ def setup():
     action = QAction("Rebuild Filtered Deck Every Day…", mw)
     action.triggered.connect(controller.configure)
     mw.form.menuTools.addAction(action)
+    gui_hooks.reviewer_did_show_question.append(controller.question_shown)
     gui_hooks.state_did_change.append(controller.state_changed)
     gui_hooks.profile_did_open.append(controller.profile_opened)
     gui_hooks.profile_will_close.append(controller.profile_closed)

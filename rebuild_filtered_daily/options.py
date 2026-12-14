@@ -1,5 +1,6 @@
 """Profile settings and explicit rebuild actions."""
 from aqt.qt import (
+    QCheckBox,
     QColor,
     QComboBox,
     QDialog,
@@ -123,6 +124,11 @@ class Options(QDialog):
         review.addWidget(self.mode, 1)
         layout.addLayout(review)
 
+        self.offline = QCheckBox(
+            "I signed out intentionally. Allow offline rebuilds for this profile."
+        )
+        self.offline.setVisible(controller.requires_sync and not controller.mw.pm.sync_auth())
+        layout.addWidget(self.offline)
         self.notice = QLabel()
         self.notice.setTextFormat(Qt.TextFormat.PlainText)
         self.notice.setWordWrap(True)
@@ -150,6 +156,7 @@ class Options(QDialog):
         self.select.clicked.connect(lambda: self.bulk(CHECKED))
         self.clear.clicked.connect(lambda: self.bulk(UNCHECKED))
         self.search.textChanged.connect(self.filter_rows)
+        self.offline.toggled.connect(self.refresh)
         self.mode.currentIndexChanged.connect(self.refresh)
         tree.itemChanged.connect(self.refresh)
         tree.currentItemChanged.connect(self.refresh)
@@ -218,6 +225,10 @@ class Options(QDialog):
         if c.syncing:
             self.notice.setText("Sync in progress…")
             return
+        signed_out = c.requires_sync and not c.mw.pm.sync_auth()
+        self.offline.setVisible(signed_out)
+        if signed_out:
+            self.now.setEnabled(False)
         _, settings = c.settings()
         day = self.col.sched.today
         states = c.statuses(settings, selected, self.mode.currentData(), day)
@@ -235,7 +246,7 @@ class Options(QDialog):
         finally:
             self.tree.blockSignals(False)
         failed = [did for did in selected if c.error_for(did, day)]
-        self.retry.setEnabled(bool(failed) and not busy)
+        self.retry.setEnabled(bool(failed) and not busy and not signed_out)
         current = self.tree.currentItem()
         error = c.error_for(current.data(0, ROLE), day) if current else None
         if not rows:
@@ -248,8 +259,10 @@ class Options(QDialog):
             text = f"Failed · {error}"
         elif failed:
             text = "Select a failed deck to see its error. Fix the filter in Anki before retrying."
-        elif c.needs_sync(day):
-            text = "Sync this profile before rebuilding."
+        elif signed_out:
+            text = "Sign in and sync, or confirm offline use and save."
+        elif "Waiting for sync" in states.values():
+            text = "Press Sync to rebuild pending decks. Manual actions start a fresh sync."
         else:
             text = ""
         self.notice.setText(text)
@@ -267,12 +280,20 @@ class Options(QDialog):
         selected = self.selected()
         mode = self.mode.currentData()
         day = self.col.sched.today
+        offline = self.offline.isVisible() and self.offline.isChecked()
+        if offline and not askUser(
+            "Allow offline rebuilds? Only continue if you stopped syncing this profile. "
+            "Rebuilding outdated cards can overwrite reviews from another device. "
+            "Signing in again will restore the sync requirement.",
+            parent=self,
+        ):
+            return
         if action:
             targets = [did for did in selected if action == "now" or c.error_for(did, day)]
             if not targets:
                 return
-            if c.needs_sync(day):
-                showWarning("Sync this profile first, then try again.", parent=self)
+            if c.requires_sync and not c.mw.pm.sync_auth():
+                showWarning("Sign in and sync before rebuilding.", parent=self)
                 return
             description = "failed" if action == "retry" else "enabled"
             noun = "deck" if len(targets) == 1 else "decks"
@@ -282,23 +303,33 @@ class Options(QDialog):
             )
             if self.search.text().strip():
                 message += " Search does not limit which checked decks are included."
+            if c.requires_sync:
+                message += (
+                    "\n\nSync other devices first. Anki will sync before rebuilding ready decks."
+                )
             if any(map(c.deferred(mode), targets)):
                 message += (
-                    "\n\nDeferred decks will wait until you leave the reviewer in this session."
+                    "\n\nThe current deck waits until it is no longer being studied."
+                    if mode == "current"
+                    else "\n\nDecks wait until you leave the reviewer."
                 )
+                if c.requires_sync:
+                    message += " Press Sync when the deferred decks are ready."
             if not askUser(message, parent=self):
                 return
-            if (
-                c.closing
-                or c.syncing
-                or c.busy
-                or c.mw.col is not self.col
-                or c.mw.pm.name != self.profile
-                or self.col.sched.today != day
-            ):
-                return
+        if (
+            c.closing
+            or c.syncing
+            or c.busy
+            or c.mw.col is not self.col
+            or c.mw.pm.name != self.profile
+            or self.col.sched.today != day
+        ):
+            return
         try:
-            c.save_options(selected, [row.data(0, ROLE) for row in self.rows()], mode)
+            c.save_options(
+                selected, [row.data(0, ROLE) for row in self.rows()], mode, offline=offline
+            )
         except Exception as error:
             showWarning(f"Could not save deck selections.\n\n{error}", parent=self)
             return

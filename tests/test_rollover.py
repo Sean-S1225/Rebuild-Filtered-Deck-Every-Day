@@ -2,7 +2,7 @@
 import importlib.util
 from concurrent.futures import Future
 from copy import deepcopy
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -25,6 +25,7 @@ def load_addon():
         "Qt",
     ):
         setattr(sys.modules["aqt.qt"], name, object)
+    sys.modules["aqt.utils"].tooltip = Mock()
     sys.modules["aqt.utils"].showWarning = lambda *args, **kwargs: None
     path = Path(__file__).resolve().parents[1] / "rebuild_filtered_daily" / "addon.py"
     spec = importlib.util.spec_from_file_location("daily_addon", path)
@@ -62,6 +63,8 @@ class RolloverTests(unittest.TestCase):
         self.sync_callbacks = []
         self.mw = SimpleNamespace(
             state="deckBrowser",
+            media_syncer=SimpleNamespace(is_syncing=lambda: False),
+            on_sync_button_clicked=Mock(),
             pm=SimpleNamespace(name="A", sync_auth=lambda: self.auth),
             col=SimpleNamespace(
                 sync_status=lambda auth: self.sync_status,
@@ -543,6 +546,184 @@ class RolloverTests(unittest.TestCase):
         self.decks[2]["name"] = "Z"
         c.check()
         self.assertEqual(self.calls, [3, 2])
+
+    def test_sync_permission_is_consumed_even_if_nothing_was_due(self):
+        self.auth = object()
+        self.mw.col.sched.today = 10
+        self.successful_sync()
+        self.controller.request()
+        self.assertEqual(self.calls, [])
+        self.successful_sync()
+        self.assertEqual(self.calls, [2, 3])
+        self.controller.request()
+        self.assertEqual(self.calls, [2, 3])
+
+    def test_manual_retry_sync_cannot_run_unrelated_due_decks(self):
+        self.auth = object()
+        self.mw.on_sync_button_clicked = self.successful_sync
+        self.controller.failed["2"] = (11, "bad search")
+        self.controller.request(retry=True)
+        self.assertEqual(self.calls, [2])
+        self.successful_sync()
+        self.assertEqual(self.calls, [2, 3])
+
+    def test_media_sync_does_not_authorize_or_launch_collection_sync(self):
+        self.auth = object()
+        self.mw.media_syncer.is_syncing = lambda: True
+        self.controller.request()
+        self.mw.on_sync_button_clicked.assert_not_called()
+        self.assertFalse(self.calls)
+        self.successful_sync()
+        self.assertEqual(self.calls, [2, 3])
+
+    def test_delayed_retry_requires_its_own_sync(self):
+        self.auth = object()
+        self.fail.add(2)
+        self.successful_sync()
+        self.fail.clear()
+        self.controller.request(retry=True)
+        self.assertEqual(self.calls, [2, 3])
+        self.controller.sync_started()
+        self.controller.sync_finished()  # cancelled
+        self.controller.check()
+        self.assertEqual(self.calls, [2, 3])
+        self.successful_sync()
+        self.assertEqual(self.calls, [2, 3, 2])
+
+    def test_deferred_subset_waits_for_sync_after_review(self):
+        self.auth = object()
+        self.mw.state = "review"
+        self.mw.reviewer = SimpleNamespace(card=SimpleNamespace(did=2))
+        self.config["profiles"]["A"]["defer"] = "current"
+        self.successful_sync()
+        self.assertEqual(self.calls, [3])
+        self.mw.state = "deckBrowser"
+        self.controller.state_changed("deckBrowser", "review")
+        self.controller.check()
+        self.assertEqual(self.calls, [3])
+        self.successful_sync()
+        self.assertEqual(self.calls, [3, 2])
+
+    def test_review_ends_during_status_verification(self):
+        self.auth = object()
+        self.mw.state = "review"
+        self.controller.sync_started()
+        self.finish_sync()
+        self.mw.state = "overview"
+        self.controller.state_changed("overview", "review")
+        self.finish_status_check()
+        self.assertEqual(self.calls, [])
+        self.successful_sync()
+        self.assertEqual(self.calls, [2, 3])
+
+    def test_different_account_cannot_use_sync_callback(self):
+        self.auth = SimpleNamespace(hkey="first")
+        self.controller.sync_started()
+        self.finish_sync()
+        self.auth = SimpleNamespace(hkey="second")
+        self.finish_status_check()
+        self.assertEqual(self.calls, [])
+
+    def test_rollback_does_not_rebuild_or_lower_completion_marker(self):
+        self.controller.check()
+        self.mw.col.sched.today = 10
+        self.controller.check()
+        self.assertEqual(self.calls, [2, 3])
+        self.controller.request()
+        self.assertEqual(self.calls, [2, 3, 2, 3])
+        self.assertEqual(self.config["profiles"]["A"]["last_rebuilt"], {"2": 11, "3": 11})
+        for day in (11, 12):
+            self.mw.col.sched.today = day
+            self.controller.check()
+        self.assertEqual(self.calls, [2, 3, 2, 3, 2, 3])
+
+    def test_rollback_respects_start_day_and_failed_day(self):
+        self.controller.save_options(["2", "4"], ["2", "4"], "all")
+        self.fail.add(2)
+        for day in (11, 9, 11, 12):
+            self.mw.col.sched.today = day
+            self.controller.check()
+        self.assertEqual(self.calls, [2, 2, 4])
+
+    def test_logout_requires_explicit_offline_choice_and_relink_restores_gate(self):
+        c = self.controller
+        self.auth = object()
+        c.profile_opened()
+        with self.assertRaises(ValueError):
+            c.save_options(["2"], ["2"], "all", offline=True)
+        self.auth = None
+        c.profile_closed()
+        c.profile_opened()
+        self.assertEqual(c.statuses(c.settings()[1], ["2"], "all", 11)["2"], "Sign in and sync")
+        c.save_options(["2"], ["2"], "all")
+        c.check()
+        self.assertEqual(self.calls, [])
+        c.save_options(["2"], ["2"], "all", offline=True)
+        c.profile_closed()
+        c.profile_opened()
+        self.assertEqual(self.calls, [2])
+        self.auth = object()
+        self.mw.col.sched.today = 12
+        c.check()
+        self.assertEqual(self.calls, [2])
+        self.successful_sync()
+        self.assertEqual(self.calls, [2, 2])
+
+    def test_changed_question_invalidates_queued_current_deck(self):
+        self.delay = True
+        self.mw.state = "review"
+        self.mw.reviewer = SimpleNamespace(card=SimpleNamespace(did=2))
+        self.config["profiles"]["A"]["defer"] = "current"
+        self.controller.check()
+        self.mw.reviewer.card.did = 3
+        self.controller.question_shown(self.mw.reviewer.card)
+        self.queued.pop().execute()
+        self.assertFalse(self.calls)
+        self.assertFalse(self.controller.busy)
+        self.delay = False
+        self.controller.check()
+        self.assertEqual(self.calls, [2])
+
+    def test_deleted_id_never_triggers_full_listing_and_can_return(self):
+        self.mw.col.decks.all = Mock(side_effect=AssertionError("full listing"))
+        self.controller.check()
+        self.controller.check()
+        self.assertFalse(self.controller.busy)
+        self.decks.append({"id": 99, "name": "Restored", "dyn": 1})
+        self.controller.check()
+        self.assertEqual(self.calls, [2, 3, 99])
+
+    def test_duplicate_install_registers_one_controller_in_either_order(self):
+        for first, second in (
+            ("12345", "rebuild_filtered_daily"),
+            ("rebuild_filtered_daily", "12345"),
+        ):
+            hooks = SimpleNamespace(
+                **{
+                    name: []
+                    for name in (
+                        "profile_did_open",
+                        "profile_will_close",
+                        "sync_will_start",
+                        "sync_did_finish",
+                        "state_did_change",
+                        "reviewer_did_show_question",
+                        "day_did_change",
+                    )
+                }
+            )
+            mw = SimpleNamespace(form=Mock(), addonManager=Mock())
+            with patch.object(addon.aqt, "mw", mw, create=True), patch.object(
+                addon, "gui_hooks", hooks
+            ), patch.object(addon, "QAction", Mock()), patch.object(addon, "MODULE", first):
+                addon.setup()
+                controller = mw._rebuild_filtered_daily
+                addon.MODULE = second
+                addon.setup()
+                self.assertIs(controller, mw._rebuild_filtered_daily)
+                mw.form.menuTools.addAction.assert_called_once()
+                self.assertTrue(all(len(hook) == 1 for hook in vars(hooks).values()))
+                self.assertIn("Two copies", self.warnings[-1])
 
     def test_closed_collection_and_overlapping_checks_are_ignored(self):
         self.controller.busy = True
