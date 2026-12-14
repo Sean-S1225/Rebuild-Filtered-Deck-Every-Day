@@ -1,5 +1,8 @@
 """Exercise scheduling with lightweight Anki adapters; no collection is touched."""
 import importlib.util
+from concurrent.futures import Future
+from copy import deepcopy
+from unittest.mock import Mock
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -10,8 +13,17 @@ def load_addon():
     for name in ("aqt", "aqt.operations", "aqt.operations.scheduling", "aqt.qt", "aqt.utils"):
         sys.modules[name] = ModuleType(name)
     sys.modules["aqt"].gui_hooks = SimpleNamespace()
-    sys.modules["aqt.operations.scheduling"].rebuild_filtered_deck = None
-    for name in ("QDialog", "QDialogButtonBox", "QLabel", "QListWidget", "QListWidgetItem", "QTimer", "QVBoxLayout", "Qt"):
+    sys.modules["aqt.operations"].CollectionOp = None
+    for name in (
+        "QDialog",
+        "QDialogButtonBox",
+        "QLabel",
+        "QListWidget",
+        "QListWidgetItem",
+        "QTimer",
+        "QVBoxLayout",
+        "Qt",
+    ):
         setattr(sys.modules["aqt.qt"], name, object)
     sys.modules["aqt.utils"].showWarning = lambda *args, **kwargs: None
     path = Path(__file__).resolve().parents[1] / "rebuild_filtered_daily" / "addon.py"
@@ -26,7 +38,9 @@ addon = load_addon()
 
 class RolloverTests(unittest.TestCase):
     def setUp(self):
-        self.config = {"profiles": {"A": {"enabled": ["2", "3", "99"], "last_rebuilt": {"2": 10, "3": 10}}}}
+        self.config = {
+            "profiles": {"A": {"enabled": ["2", "3", "99"], "last_rebuilt": {"2": 10, "3": 10}}}
+        }
         self.decks = [
             {"id": 1, "name": "Normal", "dyn": 0},
             {"id": 2, "name": "Backlog", "dyn": 1},
@@ -35,26 +49,40 @@ class RolloverTests(unittest.TestCase):
         ]
         self.calls = []
         self.fail = set()
-        self.controller = addon.DailyRebuilder.__new__(addon.DailyRebuilder)
-        self.controller.busy = False
-        self.controller.timer = SimpleNamespace(stop=lambda: None)
-        self.controller.mw = SimpleNamespace(
-            pm=SimpleNamespace(name="A"),
+        self.warnings = []
+        addon.showWarning = lambda message, parent: self.warnings.append(message)
+        addon.QTimer = Mock(side_effect=lambda mw: Mock())
+        addon.QTimer.singleShot.side_effect = lambda delay, callback: callback()
+        self.queued = []
+        self.delay = False
+        self.write_error = False
+        self.dispatch_error = False
+        self.auth = None
+        self.sync_status = SimpleNamespace(required=0, NO_CHANGES=0)
+        self.sync_callbacks = []
+        self.mw = SimpleNamespace(
+            pm=SimpleNamespace(name="A", sync_auth=lambda: self.auth),
             col=SimpleNamespace(
-                sched=SimpleNamespace(today=11),
+                sync_status=lambda auth: self.sync_status,
+                sync_collection=Mock(return_value=SimpleNamespace(required=0, NO_CHANGES=0)),
+                full_upload_or_download=Mock(return_value=None),
+                sched=SimpleNamespace(today=11, rebuild_filtered_deck=self.rebuild),
                 decks=SimpleNamespace(
                     all=lambda: self.decks,
                     get=lambda did, default: next((d for d in self.decks if d["id"] == did), None),
                 ),
             ),
             addonManager=SimpleNamespace(
-                getConfig=lambda _: self.config,
-                writeConfig=lambda _, config: None,
+                getConfig=lambda _: deepcopy(self.config), writeConfig=self.write_config,
             ),
+            taskman=SimpleNamespace(run_in_background=self.queue_status_check),
         )
         outer = self
 
         class Operation:
+            def __init__(self, parent, run):
+                self.run = run
+
             def success(self, callback):
                 self.ok = callback
                 return self
@@ -64,18 +92,320 @@ class RolloverTests(unittest.TestCase):
                 return self
 
             def run_in_background(self):
-                outer.calls.append(self.did)
-                if self.did in outer.fail:
-                    self.error(ValueError("Invalid search"))
+                if outer.dispatch_error:
+                    outer.dispatch_error = False
+                    raise RuntimeError("cannot dispatch")
+                if outer.delay:
+                    outer.queued.append(self)
                 else:
-                    self.ok(None)
+                    self.execute()
 
-        def rebuild(*, parent, deck_id):
-            op = Operation()
-            op.did = deck_id
-            return op
+            def execute(self):
+                try:
+                    result = self.run(outer.mw.col)
+                except Exception as error:
+                    self.error(error)
+                else:
+                    self.ok(result)
 
-        addon.rebuild_filtered_deck = rebuild
+        addon.CollectionOp = Operation
+        self.controller = addon.DailyRebuilder(self.mw)
+
+    def write_config(self, module, config):
+        if self.write_error:
+            raise OSError("disk full")
+        self.config = deepcopy(config)
+
+    def rebuild(self, did):
+        self.calls.append(did)
+        if did in self.fail:
+            raise ValueError("Invalid search")
+
+    def finish_sync(self):
+        self.mw.col.sync_collection(self.auth, True)
+        self.controller.sync_finished()
+
+    def successful_sync(self):
+        self.controller.sync_started()
+        self.finish_sync()
+        self.finish_status_check()
+
+    def queue_status_check(self, task, callback):
+        self.sync_callbacks.append((task, callback))
+
+    def finish_status_check(self, error=None):
+        task, callback = self.sync_callbacks.pop(0)
+        future = Future()
+        if error:
+            future.set_exception(error)
+        else:
+            future.set_result(task())
+        callback(future)
+
+    def test_linked_profile_waits_for_sync_and_clean_status(self):
+        self.auth = object()
+        self.controller.check()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.config["profiles"]["A"]["last_rebuilt"]["2"], 10)
+        self.controller.sync_started()
+        self.controller.check()
+        self.assertEqual(self.calls, [])
+        self.finish_sync()
+        self.assertEqual(self.calls, [])
+        self.finish_status_check()
+        self.assertEqual(self.calls, [2, 3])
+        self.controller.check()
+        self.assertEqual(self.calls, [2, 3])
+        self.controller.mw.col.sched.today = 12
+        self.controller.check()
+        self.assertEqual(self.calls, [2, 3])
+        self.controller.sync_started()
+        self.finish_sync()
+        self.finish_status_check()
+        self.assertEqual(self.calls, [2, 3, 2, 3])
+
+    def test_failed_or_incomplete_sync_leaves_rebuild_pending(self):
+        self.auth = object()
+        for status in (1, 2):
+            self.sync_status.required = status
+            self.controller.sync_started()
+            self.finish_sync()
+            self.finish_status_check()
+            self.controller.check()
+            self.assertEqual(self.calls, [])
+        self.controller.sync_started()
+        self.finish_sync()
+        self.finish_status_check(error=RuntimeError("Offline"))
+        self.controller.check()
+        self.assertEqual(self.calls, [])
+        self.sync_status.required = 0
+        self.controller.sync_started()
+        self.finish_sync()
+        self.finish_status_check()
+        self.assertEqual(self.calls, [2, 3])
+
+    def test_sync_status_callbacks_cannot_cross_sessions_or_days(self):
+        self.auth = object()
+        for invalidate in (
+            lambda: self.controller.profile_closed(),
+            lambda: setattr(self.controller.mw.pm, "name", "B"),
+            lambda: setattr(self.controller.mw.col.sched, "today", 12),
+            lambda: self.controller.sync_started(),
+        ):
+            self.controller.closing = False
+            self.controller.mw.pm.name = "A"
+            self.controller.mw.col.sched.today = 11
+            self.controller.sync_started()
+            self.finish_sync()
+            invalidate()
+            self.finish_status_check()
+            self.assertEqual(self.calls, [])
+
+    def test_shutdown_sync_does_not_rebuild(self):
+        self.auth = object()
+        self.controller.profile_closed()
+        self.controller.sync_started()
+        self.controller.sync_finished()
+        self.assertEqual(self.sync_callbacks, [])
+        self.assertEqual(self.calls, [])
+
+    def test_auth_failure_does_not_enable_offline_rebuild(self):
+        self.auth = object()
+        self.controller.sync_started()
+        self.auth = None  # Anki clears credentials on an authentication error.
+        self.controller.sync_finished()
+        self.controller.check()
+        self.assertEqual(self.calls, [])
+
+    def test_subsequent_same_day_sync_does_not_repeat_rebuild(self):
+        self.auth = object()
+        for _ in range(2):
+            self.controller.sync_started()
+            self.finish_sync()
+            self.finish_status_check()
+        self.assertEqual(self.calls, [2, 3])
+
+    def test_cached_clean_status_cannot_authorize_failed_or_cancelled_sync(self):
+        self.auth = object()
+        col = self.mw.col
+        original = col.sync_collection
+        for error in (OSError("offline"), InterruptedError("cancelled")):
+            original.side_effect = error
+            self.controller.sync_started()
+            with self.assertRaises(type(error)):
+                col.sync_collection(self.auth, True)
+            self.controller.sync_finished()
+            self.assertIs(col.sync_collection, original)
+            self.assertEqual(self.sync_callbacks, [])
+            self.controller.check()
+            self.assertEqual(self.calls, [])
+        original.side_effect = None
+        self.successful_sync()
+        self.assertEqual(self.calls, [2, 3])
+
+    def test_profile_close_restores_class_methods_and_invalidates_attempt(self):
+        class Collection:
+            sched = self.mw.col.sched
+
+            def sync_collection(self, auth, sync_media):
+                return SimpleNamespace(required=0, NO_CHANGES=0)
+
+            def full_upload_or_download(self, **kwargs):
+                pass
+
+        self.auth = object()
+        col = self.mw.col = Collection()
+        self.controller.sync_started()
+        self.assertIn("sync_collection", vars(col))
+        col.sync_collection(self.auth, True)
+        self.controller.profile_closed()
+        self.assertEqual(vars(col), {})
+        self.controller.sync_finished()
+        self.assertEqual(self.sync_callbacks, [])
+
+    def test_sync_spanning_rollover_does_not_authorize_next_day(self):
+        self.auth = object()
+        self.controller.sync_started()
+        self.mw.col.sched.today += 1
+        self.finish_sync()
+        self.assertEqual(self.sync_callbacks, [])
+        self.controller.check()
+        self.assertEqual(self.calls, [])
+        self.successful_sync()
+        self.assertEqual(self.calls, [2, 3])
+
+    def test_sync_between_mutation_and_callback_preserves_completed_deck(self):
+        self.delay = True
+        self.controller.check()
+        op = self.queued.pop()
+        result = op.run(self.mw.col)
+        self.auth = object()
+        self.controller.sync_started()
+        op.ok(result)
+        self.assertFalse(self.controller.busy)
+        self.assertEqual(self.queued, [])
+        self.delay = False
+        self.finish_sync()
+        self.finish_status_check()
+        self.assertEqual(self.calls, [2, 3])
+
+    def test_full_sync_requires_completed_transfer(self):
+        self.auth = object()
+        col = self.mw.col
+        col.sync_collection.return_value.required = 2
+        self.controller.sync_started()
+        self.finish_sync()  # cancelled at the upload/download prompt
+        self.assertEqual(self.sync_callbacks, [])
+        for upload in (True, False):
+            col.full_upload_or_download.side_effect = InterruptedError()
+            self.controller.sync_started()
+            col.sync_collection(self.auth, True)
+            with self.assertRaises(InterruptedError):
+                col.full_upload_or_download(auth=self.auth, upload=upload)
+            self.controller.sync_finished()
+            self.assertEqual(self.sync_callbacks, [])
+        col.full_upload_or_download.side_effect = None
+        self.controller.sync_started()
+        col.sync_collection(self.auth, True)
+        col.full_upload_or_download(auth=self.auth, upload=False)
+        self.controller.sync_finished()
+        self.finish_status_check()
+        self.assertEqual(self.calls, [2, 3])
+
+    def test_auth_requirement_survives_restart_and_is_profile_local(self):
+        self.auth = object()
+        self.controller.profile_opened()
+        self.controller.sync_started()
+        self.auth = None
+        self.controller.sync_finished()
+        self.controller.profile_closed()
+        self.controller = addon.DailyRebuilder(self.mw)
+        self.controller.profile_opened()
+        self.assertEqual(self.calls, [])
+        self.auth = object()
+        self.successful_sync()
+        self.assertEqual(self.calls, [2, 3])
+        self.controller.profile_closed()
+        self.mw.pm.name = "B"
+        self.auth = None
+        self.config["profiles"]["B"] = {"enabled": ["4"]}
+        self.controller.profile_opened()
+        self.assertEqual(self.calls, [2, 3, 4])
+
+    def test_failure_suppression_is_per_deck_and_day(self):
+        self.fail.add(2)
+        self.controller.profile_opened()
+        self.controller.check()
+        self.controller.timer.stop.assert_not_called()
+        self.assertEqual(self.calls, [2, 3])
+        self.assertEqual(len(self.warnings), 1)
+        self.mw.col.sched.today += 1
+        self.controller.check()
+        self.assertEqual(self.calls, [2, 3, 2, 3])
+        self.fail.clear()
+        self.controller.profile_closed()
+        self.controller.profile_opened()
+        self.assertEqual(self.calls, [2, 3, 2, 3, 2])
+
+    def test_sync_does_not_retry_failed_deck_same_day(self):
+        self.auth = object()
+        self.fail.add(2)
+        self.successful_sync()
+        self.successful_sync()
+        self.assertEqual(self.calls, [2, 3])
+        self.assertEqual(len(self.warnings), 1)
+
+    def test_linked_queued_rebuild_rechecks_day_before_mutation(self):
+        self.auth = object()
+        self.delay = True
+        self.successful_sync()
+        self.mw.col.sched.today += 1
+        self.queued.pop().execute()
+        self.assertFalse(self.controller.busy)
+        self.controller.check()
+        self.assertEqual(self.queued, [])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.warnings, [])
+        self.delay = False
+        self.successful_sync()
+        self.assertEqual(self.calls, [2, 3])
+
+    def test_rollover_between_execution_and_callback_stops_old_queue(self):
+        self.delay = True
+        self.controller.check()
+        op = self.queued.pop()
+        result = op.run(self.mw.col)
+        self.mw.col.sched.today += 1
+        op.ok(result)
+        self.assertEqual(self.queued, [])
+        self.assertEqual(self.config["profiles"]["A"]["last_rebuilt"], {"2": 11, "3": 10})
+        self.delay = False
+        self.controller.check()
+        self.controller.check()
+        self.assertEqual(self.calls, [2, 2, 3])
+
+    def test_write_failure_retries_only_persistence_across_reopen(self):
+        self.write_error = True
+        self.controller.check()
+        self.assertFalse(self.controller.busy)
+        self.controller.profile_closed()
+        self.controller.profile_opened()
+        self.assertEqual(self.config["profiles"]["A"]["last_rebuilt"], {"2": 10, "3": 10})
+        self.assertEqual(len(self.warnings), 1)
+        self.write_error = False
+        self.controller.check()
+        self.assertEqual(self.config["profiles"]["A"]["last_rebuilt"], {"2": 11, "3": 11})
+        self.assertEqual(self.calls, [2, 3])
+        self.mw.col.sched.today += 1
+        self.controller.check()
+        self.assertEqual(self.calls, [2, 3, 2, 3])
+
+    def test_dispatch_failure_releases_batch_and_runs_sibling(self):
+        self.dispatch_error = True
+        self.controller.check()
+        self.assertFalse(self.controller.busy)
+        self.assertEqual(self.calls, [3])
+        self.assertIn("cannot dispatch", self.warnings[0])
 
     def test_rollover_rebuilds_only_enabled_existing_filtered_decks_once(self):
         self.controller.check()
